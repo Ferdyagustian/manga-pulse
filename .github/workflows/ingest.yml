@@ -1,0 +1,173 @@
+name: Ingest and Publish
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch: {}
+
+concurrency:
+  group: manga-pulse-ingest
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  ingest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+
+      - name: Compute active UTC partition year
+        id: meta
+        run: |
+          set -euo pipefail
+          ACTIVE_YEAR=$(python -c "from manga_pulse.analytics import floor_snapshot_slot; print(floor_snapshot_slot()[:4])")
+          echo "active_year=${ACTIVE_YEAR}" >> "$GITHUB_OUTPUT"
+          mkdir -p data/history data/backup dist
+
+      - name: Download all yearly Parquet partitions from Release data-latest
+        id: download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ERR_FILE=$(mktemp)
+          trap 'rm -f "$ERR_FILE"' EXIT
+          RC=0
+          ALL_ASSETS=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/data-latest" --jq '.assets[].name' 2>"$ERR_FILE") || RC=$?
+          if [ "$RC" -eq 0 ]; then
+            echo "release_exists=true" >> "$GITHUB_OUTPUT"
+            ASSETS=$(printf '%s\n' "$ALL_ASSETS" | grep -E '^manga_pulse_[0-9]{4}\.parquet$' || true)
+            if [ -n "$ASSETS" ]; then
+              while IFS= read -r asset; do
+                echo "Downloading ${asset}"
+                gh release download data-latest \
+                  --repo "$GITHUB_REPOSITORY" \
+                  --pattern "$asset" \
+                  --dir data/history \
+                  --clobber
+              done <<< "$ASSETS"
+            else
+              echo "Release data-latest exists but contains no yearly Parquet assets yet."
+            fi
+          elif grep -qE 'HTTP 404|"status":"404"' "$ERR_FILE"; then
+            echo "release_exists=false" >> "$GITHUB_OUTPUT"
+            echo "Release data-latest not found yet (first run); starting with empty history."
+          else
+            cat "$ERR_FILE" >&2
+            exit "$RC"
+          fi
+
+      - name: Stage pre-run active-year Parquet backup
+        env:
+          ACTIVE_YEAR: ${{ steps.meta.outputs.active_year }}
+        run: |
+          set -euo pipefail
+          ACTIVE_FILE="data/history/manga_pulse_${ACTIVE_YEAR}.parquet"
+          if [ -f "$ACTIVE_FILE" ]; then
+            cp "$ACTIVE_FILE" "data/backup/manga_pulse_${ACTIVE_YEAR}_prev.parquet"
+          fi
+
+      - name: Upload pre-run Parquet backup artifact (30-day retention)
+        uses: actions/upload-artifact@v4
+        with:
+          name: parquet-backup-${{ steps.meta.outputs.active_year }}-${{ github.run_id }}
+          path: data/backup/manga_pulse_${{ steps.meta.outputs.active_year }}_prev.parquet
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Run manga-pulse ingest pipeline
+        run: manga-pulse ingest --history-dir data/history --output-dir dist
+
+      - name: Publish compacted Parquet to Release data-latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_EXISTS: ${{ steps.download.outputs.release_exists }}
+        run: |
+          set -euo pipefail
+          UPLOAD_YEAR=$(python -c "import json; print(json.load(open('dist/pulse-latest.json', encoding='utf-8'))['dataAsOf'][:4])")
+          if ! printf '%s\n' "$UPLOAD_YEAR" | grep -qE '^[0-9]{4}$'; then
+            echo "Invalid UPLOAD_YEAR parsed from dist/pulse-latest.json: ${UPLOAD_YEAR}" >&2
+            exit 1
+          fi
+          if [ "$RELEASE_EXISTS" != "true" ]; then
+            gh release create data-latest \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "MANGA-PULSE Compacted Parquet Snapshots" \
+              --notes "Automated yearly ZSTD-compressed Parquet partitions produced by GitHub Actions. Not committed to Git history." \
+              --latest=false
+          fi
+          if [ -f "data/backup/manga_pulse_${UPLOAD_YEAR}_prev.parquet" ]; then
+            gh release upload data-latest \
+              "data/backup/manga_pulse_${UPLOAD_YEAR}_prev.parquet" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber
+          fi
+          gh release upload data-latest \
+            "data/history/manga_pulse_${UPLOAD_YEAR}.parquet" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+      - name: Upload dist artifact for GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+      - name: Conditional keepalive commit (last commit >= 30 days)
+        if: success() && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          LAST_COMMIT_TS=$(git log -1 --format=%ct)
+          NOW_TS=$(date -u +%s)
+          AGE_DAYS=$(( (NOW_TS - LAST_COMMIT_TS) / 86400 ))
+          echo "Last commit age: ${AGE_DAYS} day(s)"
+          if [ "$AGE_DAYS" -ge 30 ]; then
+            TODAY_UTC=$(date -u +%Y-%m-%d)
+            printf '%s\n' "$TODAY_UTC" > .github/keepalive.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .github/keepalive.txt
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(keepalive): refresh scheduled cron activity (${TODAY_UTC})"
+              git push origin HEAD:main
+            fi
+          else
+            echo "Commit age < 30 days; skipping keepalive commit."
+          fi
+
+  deploy:
+    needs: ingest
+    if: success()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy JSON artifacts to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
